@@ -1,0 +1,401 @@
+<?php
+/**
+ * Plugin Name:       MMM · Forms API
+ * Description:        Endpoint REST headless multi-form para el front estático (Astro). Cada form se define en un registry (título + campos con reglas); la validación server-side es genérica (dirigida por ese registry). Verifica Cloudflare Turnstile, honeypot, rate-limit por IP, guarda el lead (CPT `mmm_lead`) y notifica por email. CORS con allowlist. El front estático NO puede "autenticarse" como servidor — la seguridad real es Turnstile + revalidación + rate-limit, no el Origin (spoofable).
+ * Version:            2.0.0
+ * Author:             MMM
+ * Requires PHP:       8.0
+ * ---------------------------------------------------------------------------
+ * CONFIG (definir en wp-config.php):
+ *   define('MMM_TURNSTILE_SECRET', 'xxxxx');   // secret de Cloudflare Turnstile (si vacío → se OMITE la verificación, solo dev)
+ *   define('MMM_LEAD_RECIPIENT', 'leads@dominio.com'); // opcional; default = admin_email
+ *
+ * Endpoint:  POST  {site}/wp-json/mmm/v1/lead
+ * Body JSON: { form:"<slug>", ...campos del form..., "cf-turnstile-response":"<token>", company:"" (honeypot) }
+ * Respuesta: { ok:true } | { ok:false, errors:{campo:msg} } | { ok:false, message }
+ *
+ * Añadir un form nuevo = una entrada en mmm_forms_registry() (o vía el filtro
+ * `mmm_forms_registry`). No hace falta tocar el handler ni la validación.
+ * ---------------------------------------------------------------------------
+ */
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+const MMM_FORMS_NS = 'mmm/v1';
+
+/**
+ * Orígenes permitidos del front. Filtrable con `mmm_forms_allowed_origins`.
+ * NOTA: el Origin es una barrera débil (spoofable con curl); la protección real
+ * es Turnstile + revalidación. Esto solo frena el abuso casual desde navegador.
+ */
+function mmm_forms_allowed_origins(): array {
+    return apply_filters('mmm_forms_allowed_origins', [
+        'http://localhost:4321',
+        'http://127.0.0.1:4321',
+        // TODO: añadir el dominio de producción del front, p.ej.:
+        // 'https://mmmpr.com',
+    ]);
+}
+
+/* ============================================================
+ * CPT para guardar los leads (visible en el admin)
+ * ============================================================ */
+add_action('init', function () {
+    register_post_type('mmm_lead', [
+        'labels' => [
+            'name'          => 'Leads',
+            'singular_name' => 'Lead',
+            'menu_name'     => 'Leads',
+        ],
+        'public'        => false,
+        'show_ui'       => true,
+        'show_in_menu'  => true,
+        'menu_icon'     => 'dashicons-email',
+        'menu_position' => 26,
+        'supports'      => ['title'],
+        'capability_type' => 'post',
+    ]);
+});
+
+/* ============================================================
+ * CORS — responder solo a los orígenes permitidos (incl. preflight)
+ * ============================================================ */
+add_action('rest_api_init', function () {
+    remove_filter('rest_pre_serve_request', 'rest_send_cors_headers');
+    add_filter('rest_pre_serve_request', function ($served) {
+        $origin = get_http_origin();
+        if ($origin && in_array($origin, mmm_forms_allowed_origins(), true)) {
+            header('Access-Control-Allow-Origin: ' . $origin);
+            header('Access-Control-Allow-Methods: POST, OPTIONS');
+            header('Access-Control-Allow-Headers: Content-Type');
+            header('Vary: Origin');
+        }
+        return $served;
+    });
+}, 15);
+
+/* ============================================================
+ * Ruta REST
+ * ============================================================ */
+add_action('rest_api_init', function () {
+    register_rest_route(MMM_FORMS_NS, '/lead', [
+        'methods'             => 'POST',
+        'callback'            => 'mmm_forms_handle_lead',
+        'permission_callback' => 'mmm_forms_permission',
+    ]);
+});
+
+/** Gate de origen (primer filtro; NO es la seguridad real). */
+function mmm_forms_permission(WP_REST_Request $req) {
+    $origin = get_http_origin();
+    // Si viene Origin y no está en la allowlist → 403. Sin Origin (curl/server) se
+    // deja pasar: igual lo frenan Turnstile + validación.
+    if ($origin && !in_array($origin, mmm_forms_allowed_origins(), true)) {
+        return new WP_Error('mmm_forbidden_origin', 'Origin not allowed.', ['status' => 403]);
+    }
+    return true;
+}
+
+/* ============================================================
+ * Handler principal
+ * ============================================================ */
+function mmm_forms_handle_lead(WP_REST_Request $req) {
+    $p = $req->get_json_params();
+    if (!is_array($p)) {
+        $p = $req->get_body_params();
+    }
+
+    // 1) Honeypot: si el campo oculto viene lleno → bot. Fingimos éxito.
+    if (!empty($p['company'])) {
+        return new WP_REST_Response(['ok' => true], 200);
+    }
+
+    // 2) Rate-limit por IP (5 por 10 min).
+    $ip = mmm_forms_client_ip();
+    $rl_key = 'mmm_rl_' . md5($ip);
+    $count = (int) get_transient($rl_key);
+    if ($count >= 5) {
+        return new WP_REST_Response(
+            ['ok' => false, 'message' => 'Demasiados intentos. Intenta más tarde.'],
+            429
+        );
+    }
+    set_transient($rl_key, $count + 1, 10 * MINUTE_IN_SECONDS);
+
+    // 3) Turnstile (anti-bot real).
+    if (!mmm_forms_verify_turnstile($p['cf-turnstile-response'] ?? '', $ip)) {
+        return new WP_REST_Response(
+            ['ok' => false, 'message' => 'Verificación anti-bot fallida. Recarga e intenta de nuevo.'],
+            400
+        );
+    }
+
+    // 4) Revalidación server-side (dirigida por el registry del form).
+    $formSlug = isset($p['form']) && is_string($p['form'])
+        ? sanitize_key($p['form'])
+        : 'request-orientation'; // compat: envíos antiguos sin `form`.
+
+    [$fields, $errors, $def] = mmm_forms_validate($formSlug, $p);
+    if ($def === null) {
+        return new WP_REST_Response(['ok' => false, 'message' => 'Formulario no reconocido.'], 400);
+    }
+    if ($errors) {
+        return new WP_REST_Response(['ok' => false, 'errors' => $errors], 422);
+    }
+
+    // 5) Persistir + notificar + hook extensible (CRM).
+    $lead_id = mmm_forms_store_lead($formSlug, $fields, $def);
+    mmm_forms_notify($formSlug, $fields, $def, $lead_id);
+
+    /**
+     * Punto de extensión para empujar el lead a un CRM u otro sistema.
+     *   add_action('mmm_lead_received', function($formSlug, $fields, $lead_id) { ... }, 10, 3);
+     */
+    do_action('mmm_lead_received', $formSlug, $fields, $lead_id);
+
+    return new WP_REST_Response(['ok' => true], 200);
+}
+
+/* ============================================================
+ * Turnstile
+ * ============================================================ */
+function mmm_forms_verify_turnstile(string $token, string $ip): bool {
+    $secret = defined('MMM_TURNSTILE_SECRET') ? MMM_TURNSTILE_SECRET : '';
+
+    // Sin secret configurado → se OMITE (solo para dev local). Avisa en el log.
+    if ($secret === '') {
+        error_log('[mmm-forms] MMM_TURNSTILE_SECRET no configurado — verificación Turnstile OMITIDA.');
+        return true;
+    }
+    if ($token === '') {
+        return false;
+    }
+
+    $resp = wp_remote_post('https://challenges.cloudflare.com/turnstile/v0/siteverify', [
+        'timeout' => 10,
+        'body'    => [
+            'secret'   => $secret,
+            'response' => $token,
+            'remoteip' => $ip,
+        ],
+    ]);
+    if (is_wp_error($resp)) {
+        error_log('[mmm-forms] Turnstile siteverify error: ' . $resp->get_error_message());
+        return false;
+    }
+
+    $body = json_decode(wp_remote_retrieve_body($resp), true);
+    return !empty($body['success']);
+}
+
+/* ============================================================
+ * Registry de forms — un form = su título + sus campos con reglas.
+ * Para añadir un form nuevo, agrega una entrada aquí (o vía el filtro).
+ * Tipos: text | textarea | email | phone | choice | checkbox.
+ * Reglas: required, min, max, options, required_if:[campo=>valor].
+ * ============================================================ */
+function mmm_forms_registry(): array {
+    return apply_filters('mmm_forms_registry', [
+        'request-orientation' => [
+            'title'  => 'Solicitud de orientación',
+            'fields' => [
+                'name'                 => ['label' => 'Nombre del beneficiario', 'type' => 'text',     'required' => true, 'min' => 2],
+                'legal-representation' => ['label' => 'Representante legal',      'type' => 'choice',   'required' => true, 'options' => ['yes', 'no']],
+                'legal-rep-name'       => ['label' => 'Nombre del rep. legal',   'type' => 'text',     'required_if' => ['legal-representation' => 'yes'], 'min' => 2],
+                'phone'                => ['label' => 'Teléfono',                'type' => 'phone',    'required' => true],
+                'email'                => ['label' => 'Correo electrónico',       'type' => 'email',    'required' => true],
+                'address'              => ['label' => 'Dirección física',         'type' => 'text',     'required' => true, 'min' => 5],
+                'consent'              => ['label' => 'Consentimiento',           'type' => 'checkbox', 'required' => true],
+            ],
+        ],
+        'contact-form' => [
+            'title'  => 'Contact Form',
+            'fields' => [
+                'name'             => ['label' => 'Nombre completo',     'type' => 'text',     'required' => true, 'min' => 2],
+                'phone'            => ['label' => 'Teléfono',            'type' => 'phone',    'required' => true],
+                'town'             => ['label' => 'Pueblo',              'type' => 'text',     'required' => true],
+                'medical-coverage' => ['label' => 'Cubierta',            'type' => 'text',     'required' => true],
+                'information'      => ['label' => 'Motivo de consulta',  'type' => 'text',     'required' => true],
+                'message'          => ['label' => 'Mensaje',             'type' => 'textarea', 'required' => true, 'max' => 235],
+                'consent'          => ['label' => 'Consentimiento',      'type' => 'checkbox', 'required' => false],
+            ],
+        ],
+        'materials-request' => [
+            'title'  => 'Formulario de Solicitud',
+            'fields' => [
+                'name'      => ['label' => 'Nombre completo',              'type' => 'text',  'required' => true, 'min' => 2],
+                'phone'     => ['label' => 'Teléfono',                     'type' => 'phone', 'required' => true],
+                'email'     => ['label' => 'Correo electrónico',           'type' => 'email', 'required' => true],
+                'plan-id'   => ['label' => 'Número de identificación del plan', 'type' => 'text', 'required' => false],
+                'address'   => ['label' => 'Dirección de envío',           'type' => 'text',  'required' => true, 'min' => 5],
+                'address-2' => ['label' => 'Dirección de envío 2',         'type' => 'text',  'required' => false],
+                'town'      => ['label' => 'Pueblo',                       'type' => 'text',  'required' => true],
+                'zip'       => ['label' => 'Código postal',               'type' => 'text',  'required' => false],
+                'coverage'  => ['label' => 'Cubierta',                     'type' => 'text',  'required' => true],
+                'documents' => ['label' => 'Documentos solicitados',       'type' => 'text',  'required' => true],
+            ],
+        ],
+        'appointment' => [
+            'title'  => 'Cita / Orientación',
+            'fields' => [
+                'name'     => ['label' => 'Nombre',             'type' => 'text',  'required' => true, 'min' => 2],
+                'lastname' => ['label' => 'Apellidos',          'type' => 'text',  'required' => true, 'min' => 2],
+                'email'    => ['label' => 'Correo electrónico', 'type' => 'email', 'required' => true],
+                'phone'    => ['label' => 'Número de teléfono', 'type' => 'phone', 'required' => true],
+                'town'     => ['label' => 'Pueblo en que reside', 'type' => 'text', 'required' => true],
+            ],
+        ],
+    ]);
+}
+
+/* ============================================================
+ * Validación / sanitización genérica (dirigida por el registry).
+ * Devuelve [ $fields, $errors, $def ] donde $fields es una lista
+ * ordenada de ['name','label','value'] (value ya en formato display).
+ * ============================================================ */
+function mmm_forms_validate(string $formSlug, array $p): array {
+    $registry = mmm_forms_registry();
+    if (!isset($registry[$formSlug])) {
+        return [[], ['form' => 'Formulario no reconocido.'], null];
+    }
+
+    $def    = $registry[$formSlug];
+    $errors = [];
+    $fields = [];
+
+    foreach ($def['fields'] as $name => $rule) {
+        $raw   = $p[$name] ?? null;
+        $type  = $rule['type'] ?? 'text';
+        $label = $rule['label'] ?? $name;
+
+        // requerido (+ requerido condicional)
+        $required = !empty($rule['required']);
+        if (!empty($rule['required_if'])) {
+            foreach ($rule['required_if'] as $depName => $depVal) {
+                if (($p[$depName] ?? null) === $depVal) {
+                    $required = true;
+                }
+            }
+        }
+
+        $display = '';
+
+        switch ($type) {
+            case 'checkbox':
+                $val = filter_var($raw, FILTER_VALIDATE_BOOLEAN);
+                if ($required && !$val) {
+                    $errors[$name] = 'Debe marcar esta casilla.';
+                }
+                $display = $val ? 'Sí' : 'No';
+                break;
+
+            case 'email':
+                $val = sanitize_email((string) ($raw ?? ''));
+                if (($required && $val === '') || ($val !== '' && !is_email($val))) {
+                    $errors[$name] = 'Ingrese un correo electrónico válido.';
+                }
+                $display = $val;
+                break;
+
+            case 'phone':
+                $val = sanitize_text_field((string) ($raw ?? ''));
+                if ($required && $val === '') {
+                    $errors[$name] = sprintf('%s es requerido.', $label);
+                } elseif ($val !== '' && !preg_match('/^[0-9()+\-\s]+$/', $val)) {
+                    $errors[$name] = 'Ingrese un teléfono válido.';
+                }
+                $display = $val;
+                break;
+
+            case 'textarea':
+            case 'text':
+            case 'choice':
+            default:
+                $val = $type === 'textarea'
+                    ? sanitize_textarea_field((string) ($raw ?? ''))
+                    : sanitize_text_field((string) ($raw ?? ''));
+                $len = mb_strlen(trim($val));
+                $min = $rule['min'] ?? 1;
+
+                if ($required && $len < $min) {
+                    $errors[$name] = sprintf('%s es requerido.', $label);
+                } elseif (!empty($rule['max']) && mb_strlen($val) > $rule['max']) {
+                    $errors[$name] = sprintf('Máximo %d caracteres.', $rule['max']);
+                } elseif (!empty($rule['options']) && $val !== '' && !in_array($val, $rule['options'], true)) {
+                    $errors[$name] = 'Opción inválida.';
+                }
+                $display = $val;
+                break;
+        }
+
+        $fields[] = ['name' => $name, 'label' => $label, 'value' => $display];
+    }
+
+    return [$fields, $errors, $def];
+}
+
+/* ============================================================
+ * Persistencia + notificación
+ * ============================================================ */
+function mmm_forms_store_lead(string $formSlug, array $fields, array $def): int {
+    $byName = [];
+    foreach ($fields as $f) {
+        $byName[$f['name']] = $f['value'];
+    }
+    // Título: "<form> — <persona>" (best-effort: name / fname lname / email).
+    $who = $byName['name']
+        ?? trim(($byName['fname'] ?? '') . ' ' . ($byName['lname'] ?? ''));
+    if ($who === '') {
+        $who = $byName['email'] ?? 'Sin nombre';
+    }
+    $title = trim(sprintf('%s — %s', $def['title'], $who));
+
+    $id = wp_insert_post([
+        'post_type'   => 'mmm_lead',
+        'post_status' => 'private',
+        'post_title'  => $title,
+    ], true);
+
+    if (is_wp_error($id)) {
+        error_log('[mmm-forms] wp_insert_post error: ' . $id->get_error_message());
+        return 0;
+    }
+
+    update_post_meta($id, 'mmm_form', $formSlug);
+    foreach ($fields as $f) {
+        update_post_meta($id, 'mmm_' . $f['name'], $f['value']);
+    }
+    return (int) $id;
+}
+
+function mmm_forms_notify(string $formSlug, array $fields, array $def, int $lead_id): void {
+    $to = defined('MMM_LEAD_RECIPIENT') ? MMM_LEAD_RECIPIENT : get_option('admin_email');
+    $subject = 'Nuevo envío — ' . $def['title'];
+
+    $lines = [];
+    foreach ($fields as $f) {
+        $lines[] = $f['label'] . ': ' . ($f['value'] !== '' ? $f['value'] : '—');
+    }
+    if ($lead_id) {
+        $lines[] = '';
+        $lines[] = 'Ver en el admin: ' . admin_url('post.php?post=' . $lead_id . '&action=edit');
+    }
+    wp_mail($to, $subject, implode("\n", $lines));
+}
+
+/* ============================================================
+ * Utilidad: IP del cliente
+ * ============================================================ */
+function mmm_forms_client_ip(): string {
+    foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'REMOTE_ADDR'] as $k) {
+        if (!empty($_SERVER[$k])) {
+            $ip = trim(explode(',', $_SERVER[$k])[0]);
+            if (filter_var($ip, FILTER_VALIDATE_IP)) {
+                return $ip;
+            }
+        }
+    }
+    return '0.0.0.0';
+}
