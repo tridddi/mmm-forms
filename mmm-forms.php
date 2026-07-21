@@ -247,6 +247,15 @@ function mmm_forms_registry(): array {
                 'town'     => ['label' => 'Pueblo en que reside', 'type' => 'text', 'required' => true],
             ],
         ],
+        'medicare' => [
+            'title'  => 'Interés en Medicare Advantage (Parte C)',
+            'fields' => [
+                'name'    => ['label' => 'Nombre completo',      'type' => 'text',     'required' => true, 'min' => 2],
+                'email'   => ['label' => 'Correo electrónico',   'type' => 'email',    'required' => true],
+                'phone'   => ['label' => 'Número de celular',    'type' => 'phone',    'required' => true],
+                'message' => ['label' => 'Preguntas y/o dudas',  'type' => 'textarea', 'required' => true],
+            ],
+        ],
     ]);
 }
 
