@@ -60,6 +60,63 @@ add_action('init', function () {
 });
 
 /* ============================================================
+ * Admin: columnas del listado + meta box con el detalle del envío
+ * ============================================================ */
+add_filter('manage_mmm_lead_posts_columns', function ($cols) {
+    return [
+        'cb'        => $cols['cb'] ?? '<input type="checkbox" />',
+        'title'     => 'Lead',
+        'mmm_formc' => 'Formulario',
+        'mmm_pagec' => 'Página',
+        'date'      => $cols['date'] ?? 'Fecha',
+    ];
+});
+
+add_action('manage_mmm_lead_posts_custom_column', function ($col, $post_id) {
+    if ($col === 'mmm_formc') {
+        echo esc_html(get_post_meta($post_id, 'mmm_form_title', true) ?: get_post_meta($post_id, 'mmm_form', true) ?: '—');
+    } elseif ($col === 'mmm_pagec') {
+        $url = get_post_meta($post_id, 'mmm_source_url', true);
+        $t   = get_post_meta($post_id, 'mmm_source_title', true);
+        if ($url) {
+            printf('<a href="%s" target="_blank" rel="noopener">%s</a>', esc_url($url), esc_html($t ?: $url));
+        } else {
+            echo '—';
+        }
+    }
+}, 10, 2);
+
+add_action('add_meta_boxes', function () {
+    add_meta_box('mmm_lead_detail', 'Detalle del envío', 'mmm_forms_render_detail_box', 'mmm_lead', 'normal', 'high');
+});
+
+function mmm_forms_render_detail_box($post) {
+    $fields    = get_post_meta($post->ID, 'mmm_fields', true);
+    $formTitle = get_post_meta($post->ID, 'mmm_form_title', true) ?: get_post_meta($post->ID, 'mmm_form', true);
+    $url       = get_post_meta($post->ID, 'mmm_source_url', true);
+    $pt        = get_post_meta($post->ID, 'mmm_source_title', true);
+    $ip        = get_post_meta($post->ID, 'mmm_ip', true);
+
+    echo '<table class="widefat striped"><tbody>';
+    printf('<tr><th style="width:220px">Formulario</th><td>%s</td></tr>', esc_html($formTitle ?: '—'));
+    if ($url) {
+        printf('<tr><th>Página</th><td><a href="%s" target="_blank" rel="noopener">%s</a></td></tr>',
+            esc_url($url), esc_html($pt ?: $url));
+    }
+    if (is_array($fields)) {
+        foreach ($fields as $f) {
+            $val = (isset($f['value']) && $f['value'] !== '') ? $f['value'] : '—';
+            printf('<tr><th>%s</th><td>%s</td></tr>', esc_html($f['label'] ?? ''), nl2br(esc_html($val)));
+        }
+    }
+    printf('<tr><th>Fecha</th><td>%s</td></tr>', esc_html(get_the_date('Y-m-d H:i', $post)));
+    if ($ip) {
+        printf('<tr><th>IP</th><td>%s</td></tr>', esc_html($ip));
+    }
+    echo '</tbody></table>';
+}
+
+/* ============================================================
  * CORS — responder solo a los orígenes permitidos (incl. preflight)
  * ============================================================ */
 add_action('rest_api_init', function () {
@@ -146,8 +203,15 @@ function mmm_forms_handle_lead(WP_REST_Request $req) {
     }
 
     // 5) Persistir + notificar + hook extensible (CRM).
-    $lead_id = mmm_forms_store_lead($formSlug, $fields, $def);
-    mmm_forms_notify($formSlug, $fields, $def, $lead_id);
+    $page = esc_url_raw((string) ($p['page'] ?? ''));
+    if ($page === '') {
+        $ref = $req->get_header('referer');
+        if ($ref) { $page = esc_url_raw($ref); }
+    }
+    $pageTitle = sanitize_text_field((string) ($p['pageTitle'] ?? ''));
+
+    $lead_id = mmm_forms_store_lead($formSlug, $fields, $def, $page, $pageTitle);
+    mmm_forms_notify($formSlug, $fields, $def, $lead_id, $page, $pageTitle);
 
     /**
      * Punto de extensión para empujar el lead a un CRM u otro sistema.
@@ -348,7 +412,7 @@ function mmm_forms_validate(string $formSlug, array $p): array {
 /* ============================================================
  * Persistencia + notificación
  * ============================================================ */
-function mmm_forms_store_lead(string $formSlug, array $fields, array $def): int {
+function mmm_forms_store_lead(string $formSlug, array $fields, array $def, string $page = '', string $pageTitle = ''): int {
     $byName = [];
     foreach ($fields as $f) {
         $byName[$f['name']] = $f['value'];
@@ -373,19 +437,29 @@ function mmm_forms_store_lead(string $formSlug, array $fields, array $def): int 
     }
 
     update_post_meta($id, 'mmm_form', $formSlug);
+    update_post_meta($id, 'mmm_form_title', $def['title']);
+    update_post_meta($id, 'mmm_fields', $fields); // snapshot ordenado (name/label/value)
     foreach ($fields as $f) {
         update_post_meta($id, 'mmm_' . $f['name'], $f['value']);
     }
+    if ($page !== '')      { update_post_meta($id, 'mmm_source_url', $page); }
+    if ($pageTitle !== '') { update_post_meta($id, 'mmm_source_title', $pageTitle); }
+    update_post_meta($id, 'mmm_ip', mmm_forms_client_ip());
+
     return (int) $id;
 }
 
-function mmm_forms_notify(string $formSlug, array $fields, array $def, int $lead_id): void {
+function mmm_forms_notify(string $formSlug, array $fields, array $def, int $lead_id, string $page = '', string $pageTitle = ''): void {
     $to = defined('MMM_LEAD_RECIPIENT') ? MMM_LEAD_RECIPIENT : get_option('admin_email');
     $subject = 'Nuevo envío — ' . $def['title'];
 
     $lines = [];
     foreach ($fields as $f) {
         $lines[] = $f['label'] . ': ' . ($f['value'] !== '' ? $f['value'] : '—');
+    }
+    if ($page !== '') {
+        $lines[] = '';
+        $lines[] = 'Página: ' . ($pageTitle !== '' ? $pageTitle . ' — ' : '') . $page;
     }
     if ($lead_id) {
         $lines[] = '';
