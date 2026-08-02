@@ -262,6 +262,17 @@ function mmm_forms_verify_turnstile(string $token, string $ip): bool {
  * ============================================================ */
 function mmm_forms_registry(): array {
     return apply_filters('mmm_forms_registry', [
+        'revista-bienestar' => [
+            'title'  => 'Suscripción Revista Bienestar',
+            'fields' => [
+                'fname'  => ['label' => 'Nombre',             'type' => 'text',        'required' => true, 'min' => 2],
+                'lname'  => ['label' => 'Apellido',           'type' => 'text',        'required' => true, 'min' => 2],
+                'email'  => ['label' => 'Correo electrónico', 'type' => 'email',       'required' => true],
+                'age'    => ['label' => 'Edad',               'type' => 'text',        'required' => true],
+                'member' => ['label' => '¿Eres afiliado?',    'type' => 'choice',      'required' => true, 'options' => ['si', 'no']],
+                'topics' => ['label' => 'Temas de interés',   'type' => 'multichoice', 'required' => false, 'options' => ['cocina', 'ejercicios', 'beneficios', 'tecnologia', 'salud', 'entretenimiento', 'nutricion', 'finanzas']],
+            ],
+        ],
         'request-orientation' => [
             'title'  => 'Solicitud de orientación',
             'fields' => [
@@ -382,6 +393,18 @@ function mmm_forms_validate(string $formSlug, array $p): array {
                 $display = $val;
                 break;
 
+            case 'multichoice':
+                $arr = is_array($raw) ? $raw : ($raw !== null && $raw !== '' ? [$raw] : []);
+                $arr = array_map(fn($v) => sanitize_text_field((string) $v), $arr);
+                if (!empty($rule['options'])) {
+                    $arr = array_values(array_filter($arr, fn($v) => in_array($v, $rule['options'], true)));
+                }
+                if ($required && empty($arr)) {
+                    $errors[$name] = sprintf('%s es requerido.', $label);
+                }
+                $display = implode(', ', $arr);
+                break;
+
             case 'textarea':
             case 'text':
             case 'choice':
@@ -412,6 +435,79 @@ function mmm_forms_validate(string $formSlug, array $p): array {
 /* ============================================================
  * Persistencia + notificación
  * ============================================================ */
+/* ============================================================
+ * Destinatarios por formulario (editable en el admin)
+ * Leads → Destinatarios. Cada form puede tener su(s) correo(s); si está vacío
+ * usa el default (MMM_LEAD_RECIPIENT o admin_email).
+ * ============================================================ */
+function mmm_forms_recipient(string $slug): string {
+    $map = get_option('mmm_forms_recipients', []);
+    $to  = (is_array($map) && !empty($map[$slug])) ? trim($map[$slug]) : '';
+    if ($to === '') {
+        $to = defined('MMM_LEAD_RECIPIENT') ? MMM_LEAD_RECIPIENT : get_option('admin_email');
+    }
+    return $to;
+}
+
+add_action('admin_menu', function () {
+    add_submenu_page(
+        'edit.php?post_type=mmm_lead',
+        'Destinatarios de formularios',
+        'Destinatarios',
+        'manage_options',
+        'mmm-forms-recipients',
+        'mmm_forms_recipients_page'
+    );
+});
+
+function mmm_forms_recipients_page() {
+    if (!current_user_can('manage_options')) {
+        return;
+    }
+    $map = get_option('mmm_forms_recipients', []);
+    if (!is_array($map)) {
+        $map = [];
+    }
+
+    if (isset($_POST['mmm_forms_recipients_nonce'])
+        && wp_verify_nonce(sanitize_text_field($_POST['mmm_forms_recipients_nonce']), 'mmm_forms_recipients')) {
+        $new = [];
+        foreach ((array) ($_POST['recipient'] ?? []) as $slug => $val) {
+            $slug   = sanitize_key($slug);
+            $emails = array_filter(array_map('sanitize_email', array_map('trim', explode(',', (string) $val))));
+            if ($emails) {
+                $new[$slug] = implode(', ', $emails);
+            }
+        }
+        update_option('mmm_forms_recipients', $new);
+        $map = $new;
+        echo '<div class="notice notice-success is-dismissible"><p>Destinatarios guardados.</p></div>';
+    }
+
+    $default = defined('MMM_LEAD_RECIPIENT') ? MMM_LEAD_RECIPIENT : get_option('admin_email');
+    $forms   = mmm_forms_registry();
+
+    echo '<div class="wrap"><h1>Destinatarios de formularios</h1>';
+    echo '<p>Correo al que llega cada Lead por email (además de guardarse en <strong>Leads</strong>). '
+        . 'Podés poner varios separados por coma. Vacío = default: <code>' . esc_html($default) . '</code>.</p>';
+    echo '<form method="post">';
+    wp_nonce_field('mmm_forms_recipients', 'mmm_forms_recipients_nonce');
+    echo '<table class="form-table"><tbody>';
+    foreach ($forms as $slug => $def) {
+        printf(
+            '<tr><th scope="row"><label for="rcp_%1$s">%2$s</label><br><code style="font-weight:normal">%1$s</code></th>'
+            . '<td><input type="text" id="rcp_%1$s" name="recipient[%1$s]" value="%3$s" class="regular-text" placeholder="%4$s"></td></tr>',
+            esc_attr($slug),
+            esc_html($def['title'] ?? $slug),
+            esc_attr($map[$slug] ?? ''),
+            esc_attr($default)
+        );
+    }
+    echo '</tbody></table>';
+    submit_button('Guardar destinatarios');
+    echo '</form></div>';
+}
+
 function mmm_forms_store_lead(string $formSlug, array $fields, array $def, string $page = '', string $pageTitle = ''): int {
     $byName = [];
     foreach ($fields as $f) {
@@ -450,7 +546,7 @@ function mmm_forms_store_lead(string $formSlug, array $fields, array $def, strin
 }
 
 function mmm_forms_notify(string $formSlug, array $fields, array $def, int $lead_id, string $page = '', string $pageTitle = ''): void {
-    $to = defined('MMM_LEAD_RECIPIENT') ? MMM_LEAD_RECIPIENT : get_option('admin_email');
+    $to = mmm_forms_recipient($formSlug);
     $subject = 'Nuevo envío — ' . $def['title'];
 
     $lines = [];
