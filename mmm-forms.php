@@ -265,8 +265,7 @@ function mmm_forms_registry(): array {
         'revista-bienestar' => [
             'title'  => 'Suscripción Revista Bienestar',
             'fields' => [
-                'fname'  => ['label' => 'Nombre',             'type' => 'text',        'required' => true, 'min' => 2],
-                'lname'  => ['label' => 'Apellido',           'type' => 'text',        'required' => true, 'min' => 2],
+                'name'   => ['label' => 'Nombre completo',    'type' => 'text',        'required' => true, 'min' => 2],
                 'email'  => ['label' => 'Correo electrónico', 'type' => 'email',       'required' => true],
                 'age'    => ['label' => 'Edad',               'type' => 'text',        'required' => true],
                 'member' => ['label' => '¿Eres afiliado?',    'type' => 'choice',      'required' => true, 'options' => ['si', 'no']],
