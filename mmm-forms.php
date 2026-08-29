@@ -169,17 +169,22 @@ function mmm_forms_handle_lead(WP_REST_Request $req) {
         return new WP_REST_Response(['ok' => true], 200);
     }
 
-    // 2) Rate-limit por IP (5 por 10 min).
+    // 2) Rate-limit por IP. El contador NO se incrementa aqui: solo los envios
+    //    que superan validacion cuentan (paso 4b). Asi un usuario que se
+    //    equivoca al escribir no se autobloquea. El freno anti-bot real es
+    //    Turnstile; esto solo acota el abuso.
+    //    Ojo: es por IP, no por persona — detras de NAT o CDN varios usuarios
+    //    comparten contador. Ajustable con el filtro `mmm_forms_rate_limit`.
     $ip = mmm_forms_client_ip();
     $rl_key = 'mmm_rl_' . md5($ip);
+    $rl_max = (int) apply_filters('mmm_forms_rate_limit', 20);
     $count = (int) get_transient($rl_key);
-    if ($count >= 5) {
+    if ($count >= $rl_max) {
         return new WP_REST_Response(
             ['ok' => false, 'message' => 'Demasiados intentos. Intenta más tarde.'],
             429
         );
     }
-    set_transient($rl_key, $count + 1, 10 * MINUTE_IN_SECONDS);
 
     // 3) Turnstile (anti-bot real).
     if (!mmm_forms_verify_turnstile($p['cf-turnstile-response'] ?? '', $ip)) {
@@ -201,6 +206,9 @@ function mmm_forms_handle_lead(WP_REST_Request $req) {
     if ($errors) {
         return new WP_REST_Response(['ok' => false, 'errors' => $errors], 422);
     }
+
+    // 4b) Envio valido: ahora si cuenta para el rate-limit.
+    set_transient($rl_key, $count + 1, 10 * MINUTE_IN_SECONDS);
 
     // 5) Persistir + notificar + hook extensible (CRM).
     $page = esc_url_raw((string) ($p['page'] ?? ''));
@@ -282,6 +290,8 @@ function mmm_forms_registry(): array {
                 'email'                => ['label' => 'Correo electrónico',       'type' => 'email',    'required' => true],
                 'address'              => ['label' => 'Dirección física',         'type' => 'text',     'required' => true, 'min' => 5],
                 'consent'              => ['label' => 'Consentimiento',           'type' => 'checkbox', 'required' => true],
+                // Lo rellena el front al pulsar "Conoce más" en una tarjeta de plan.
+                'plan'                 => ['label' => 'Plan de interés',      'type' => 'text',     'required' => false],
             ],
         ],
         'contact-form' => [
@@ -555,10 +565,6 @@ function mmm_forms_notify(string $formSlug, array $fields, array $def, int $lead
     if ($page !== '') {
         $lines[] = '';
         $lines[] = 'Página: ' . ($pageTitle !== '' ? $pageTitle . ' — ' : '') . $page;
-    }
-    if ($lead_id) {
-        $lines[] = '';
-        $lines[] = 'Ver en el admin: ' . admin_url('post.php?post=' . $lead_id . '&action=edit');
     }
     wp_mail($to, $subject, implode("\n", $lines));
 }
